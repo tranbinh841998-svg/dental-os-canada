@@ -1,0 +1,6 @@
+{
+  "name": "DENTAL OS",
+  "description": "Comprehensive dental clinic management platform for Canadian practices — multi-chair scheduling, patient charts, FDI odontograms, treatment plans, CAD billing, and RBAC.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

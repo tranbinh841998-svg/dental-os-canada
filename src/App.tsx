@@ -13,6 +13,8 @@ import {
 } from './pages/auth/AuthFlowPages';
 import OnboardingPage from './pages/OnboardingPage';
 import DashboardPage from './pages/DashboardPage';
+import DoctorWorkspacePage from './pages/DoctorWorkspacePage';
+import ClinicalVisitPage from './pages/ClinicalVisitPage';
 import ClinicPage from './pages/ClinicPage';
 import AppointmentsPage from './pages/AppointmentsPage';
 import PatientsPage from './pages/PatientsPage';
@@ -121,6 +123,8 @@ export default function App() {
             }
           >
             <Route path="/dashboard" element={<DashboardPage />} />
+            <Route path="/doctor-workspace" element={<DoctorWorkspacePage />} />
+            <Route path="/visits/:id" element={<ClinicalVisitPage />} />
             <Route path="/clinic" element={<ClinicPage />} />
             <Route path="/appointments" element={<AppointmentsPage />} />
             <Route path="/patients" element={<PatientsPage />} />

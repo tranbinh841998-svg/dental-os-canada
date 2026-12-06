@@ -1,5 +1,7 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'path';
+import { authLink, googleAuthorization, googleIdentity, googleSettings, mailConfigured, sendAuthMail } from './authProviders.ts';
+import { canAccessPatient, checkDoctorAvailability, installDoctorWorkflow } from './doctorWorkflow.ts';
 import type {
   Appointment,
   AppointmentStatus,
@@ -137,12 +139,10 @@ function createNotification(
   });
 }
 
-function buildAuthPayload(profile: StoredProfile) {
+function buildAuthPayload(profile: StoredProfile, clinicId?: string | null) {
   const store = getStore();
-  const member =
-    store.clinicMembers.find((m) => m.profileId === profile.id && m.status === 'active') ||
-    store.clinicMembers.find((m) => m.profileId === profile.id) ||
-    null;
+  const member = store.clinicMembers.find((m) => m.profileId === profile.id && m.status === 'active' &&
+    (!clinicId || m.clinicId === clinicId)) || null;
   const clinic = member ? store.clinics.find((c) => c.id === member.clinicId) || null : null;
   const permissions =
     clinic && member
@@ -247,8 +247,8 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
 }
 
 function requireClinic(req: AuthedRequest, res: Response, next: NextFunction) {
-  if (!req.auth?.clinic || !req.auth?.member) {
-    res.status(403).json({ error: 'Clinic onboarding has not been completed yet.' });
+  if (!req.auth?.clinic || req.auth.member?.status !== 'active' || !req.auth.profile.emailVerified || !req.auth.clinic.onboardingCompleted) {
+    res.status(403).json({ error: 'An active, verified clinic membership is required.' });
     return;
   }
   next();
@@ -270,11 +270,14 @@ function requirePermission(module: ModuleKey, action: PermissionAction) {
   };
 }
 
+installDoctorWorkflow(router, requireAuth, recordAudit, createNotification);
+
 // ---------- SYSTEM STATUS ----------
 router.get('/system/status', (_req, res) => {
   res.json({
     mode: 'local_demo',
-    googleOAuthConfigured: false,
+    googleOAuthConfigured: Boolean(googleSettings()),
+    emailDeliveryConfigured: mailConfigured(),
     demoPasswordHint: DEMO_PASSWORD,
     demoAccounts: [
       { email: 'dr.vance@dentalos.ca', role: 'clinic_owner', label: 'Clinic Owner' },
@@ -308,21 +311,21 @@ router.post('/auth/login', (req, res) => {
     return;
   }
 
-  const member = store.clinicMembers.find((m) => m.profileId === profile.id);
-  if (member && member.status === 'disabled') {
+  const active = store.clinicMembers.find((m) => m.profileId === profile.id && m.status === 'active');
+  if (!active && (store.clinicMembers.some((m) => m.profileId === profile.id && m.status === 'disabled') || profile.emailVerified && !profile.isOwnerAccount)) {
     res.status(403).json({ error: 'Staff access for this clinic has been disabled.' });
     return;
   }
 
   const ttlMs = rememberMe ? 1000 * 60 * 60 * 24 * 7 : 1000 * 60 * 60 * 12;
-  const token = signSessionToken({ sub: profile.id, clinicId: member?.clinicId || null }, ttlMs);
+  const token = signSessionToken({ sub: profile.id, clinicId: active?.clinicId || null }, ttlMs);
   const session = buildAuthPayload(profile);
   setSessionCookie(req, res, token, ttlMs);
 
   res.json({
     token,
     ...session,
-    demoVerificationCode: !profile.emailVerified ? profile.verificationCode : undefined,
+    demoVerificationCode: !mailConfigured() && !profile.emailVerified ? profile.verificationCode : undefined,
   });
 });
 
@@ -331,7 +334,7 @@ router.post('/auth/logout', (req, res) => {
   res.json({ ok: true });
 });
 
-router.post('/auth/register', (req, res) => {
+router.post('/auth/register', async (req, res) => {
   const fullName = String(req.body?.fullName || '').trim();
   const email = String(req.body?.email || '').trim().toLowerCase();
   const phone = String(req.body?.phone || '').trim();
@@ -373,6 +376,9 @@ router.post('/auth/register', (req, res) => {
     isOwnerAccount: true,
     passwordHash: hashPassword(password),
     verificationCode,
+    verificationExpiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
+    verificationSentAt: now,
+    verificationAttempts: 0,
     createdAt: now,
     updatedAt: now,
   };
@@ -380,13 +386,20 @@ router.post('/auth/register', (req, res) => {
   store.profiles.push(newProfile);
   saveStore();
 
+  let verificationDeliveryFailed = false;
+  try {
+    await sendAuthMail(email, 'Verify your Dental OS email', `Your Dental OS verification code is ${verificationCode}. It expires in 15 minutes.`);
+  } catch {
+    verificationDeliveryFailed = true;
+  }
   const ttlMs = 1000 * 60 * 60 * 12;
   const token = signSessionToken({ sub: newProfile.id, clinicId: null }, ttlMs);
   setSessionCookie(req, res, token, ttlMs);
   res.status(201).json({
     token,
     ...buildAuthPayload(newProfile),
-    demoVerificationCode: verificationCode,
+    demoVerificationCode: mailConfigured() ? undefined : verificationCode,
+    verificationDeliveryFailed,
   });
 });
 
@@ -399,13 +412,22 @@ router.post('/auth/verify-email', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
 
+  if ((profile.verificationAttempts ?? 0) >= 5 ||
+    (profile.verificationExpiresAt && Date.parse(profile.verificationExpiresAt) <= Date.now())) {
+    res.status(429).json({ error: 'Request a new verification code to continue.' });
+    return;
+  }
   if (!code || code !== profile.verificationCode) {
+    profile.verificationAttempts = (profile.verificationAttempts ?? 0) + 1;
+    saveStore();
     res.status(400).json({ error: 'Invalid email verification code.' });
     return;
   }
 
   profile.emailVerified = true;
   profile.verificationCode = undefined;
+  profile.verificationExpiresAt = undefined;
+  profile.verificationAttempts = undefined;
   profile.updatedAt = nowISO();
   saveStore();
 
@@ -415,47 +437,66 @@ router.post('/auth/verify-email', requireAuth, (req: AuthedRequest, res) => {
   });
 });
 
-router.post('/auth/resend-verification', requireAuth, (req: AuthedRequest, res) => {
+router.post('/auth/resend-verification', requireAuth, async (req: AuthedRequest, res) => {
   const profile = req.auth!.profile;
   if (profile.emailVerified) {
     res.json({ message: 'Email has already been verified.' });
     return;
   }
-  profile.verificationCode = generateVerificationCode();
+  if (mailConfigured() && profile.verificationSentAt && Date.now() - Date.parse(profile.verificationSentAt) < 60_000) {
+    res.status(429).json({ error: 'Wait one minute before requesting a new code.' });
+    return;
+  }
+  const code = generateVerificationCode();
+  profile.verificationCode = code;
+  profile.verificationSentAt = nowISO();
+  profile.verificationExpiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
+  profile.verificationAttempts = 0;
   profile.updatedAt = nowISO();
   saveStore();
-  res.json({
-    message: 'A new verification code has been generated.',
-    demoVerificationCode: profile.verificationCode,
-  });
+  try {
+    const delivered = await sendAuthMail(profile.email, 'Verify your Dental OS email', `Your verification code is ${code}. It expires in 15 minutes.`);
+    res.json({ message: delivered ? 'A new code was emailed.' : 'A demo code was generated.', demoVerificationCode: delivered ? undefined : code });
+  } catch {
+    res.status(502).json({ error: 'Email delivery is temporarily unavailable. Try again in a minute.' });
+  }
 });
 
-router.post('/auth/forgot-password', (req, res) => {
+router.post('/auth/forgot-password', async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   if (!email) {
     res.status(400).json({ error: 'Please enter your email address.' });
     return;
   }
-
+  const message = 'If the account supports email recovery, check its inbox for a password reset link.';
   const store = getStore();
-  const profile = store.profiles.find((p) => p.email.toLowerCase() === email);
-  if (!profile) {
-    res.json({
-      message: 'If an account matches that email, a password reset link has been generated.',
-    });
+  const profile = store.profiles.find((p) => p.email.toLowerCase() === email && p.isActive && p.emailVerified);
+  const deliver = mailConfigured();
+  // Test addresses are reserved for synthetic users in local and staging review.
+  const demo = !deliver && email.endsWith('.test');
+  if (!profile || (!deliver && !demo) || (deliver && profile.resetRequestedAt &&
+    Date.now() - Date.parse(profile.resetRequestedAt) < 60_000)) {
+    res.json({ message });
     return;
   }
-
   const resetToken = generateToken();
   profile.resetToken = resetToken;
-  profile.resetTokenExpiresAt = new Date(Date.now() + 1000 * 60 * 30).toISOString();
-  profile.updatedAt = nowISO();
+  profile.resetTokenExpiresAt = new Date(Date.now() + 30 * 60_000).toISOString();
+  profile.resetRequestedAt = nowISO();
   saveStore();
 
-  res.json({
-    message: 'Password reset link is ready (Local Demo Mode).',
-    demoResetToken: resetToken,
-  });
+  if (demo) {
+    res.json({ message: 'A reset link was generated for this synthetic test account.', demoResetToken: resetToken });
+    return;
+  }
+  try {
+    await sendAuthMail(profile.email, 'Reset your Dental OS password',
+      `Reset your password within 30 minutes: ${authLink('/reset-password', resetToken)}`);
+  } catch {
+    // Keep the response independent of account existence.
+    console.error('Dental OS reset email could not be delivered.');
+  }
+  res.json({ message });
 });
 
 router.post('/auth/reset-password', (req, res) => {
@@ -530,6 +571,12 @@ router.post('/auth/accept-invitation', (req, res) => {
     res.status(404).json({ error: 'Invitation is invalid or no longer active.' });
     return;
   }
+  if (new Date(invite.expiresAt).getTime() <= Date.now()) {
+    invite.status = 'expired';
+    saveStore();
+    res.status(410).json({ error: 'Clinic invitation has expired.' });
+    return;
+  }
   if (!isAssignableStaffRole(invite.roleKey)) {
     res.status(403).json({ error: 'Staff invitations cannot grant Clinic Owner privileges.' });
     return;
@@ -537,6 +584,14 @@ router.post('/auth/accept-invitation', (req, res) => {
 
   const now = nowISO();
   let profile = store.profiles.find((p) => p.email.toLowerCase() === invite.email.toLowerCase());
+  if (profile && (!profile.isActive || !verifyPassword(password, profile.passwordHash))) {
+    res.status(403).json({ error: 'Use your existing account password to accept this invitation.' });
+    return;
+  }
+  if (profile && store.clinicMembers.some((m) => m.clinicId === invite.clinicId && m.profileId === profile!.id && m.status === 'disabled')) {
+    res.status(403).json({ error: 'Clinic access has been disabled. Contact the clinic owner.' });
+    return;
+  }
   if (!profile) {
     profile = {
       id: generateId('usr'),
@@ -554,7 +609,6 @@ router.post('/auth/accept-invitation', (req, res) => {
   } else {
     profile.fullName = fullName;
     profile.phone = phone;
-    profile.passwordHash = hashPassword(password);
     profile.emailVerified = true;
     profile.updatedAt = now;
   }
@@ -584,8 +638,67 @@ router.post('/auth/accept-invitation', (req, res) => {
   setSessionCookie(req, res, sessionToken, ttlMs);
   res.json({
     token: sessionToken,
-    ...buildAuthPayload(profile),
+    ...buildAuthPayload(profile, invite.clinicId),
   });
+});
+
+const googleCookie = 'dental_google_handshake';
+
+function startGoogle(res: Response, profileId?: string) {
+  const settings = googleSettings();
+  if (!settings) { res.status(503).json({ error: 'Google sign-in is not configured.' }); return; }
+  const state = generateToken();
+  const verifier = generateToken() + generateToken();
+  const ttlMs = 10 * 60_000;
+  res.cookie(googleCookie, signSessionToken({ sub: state, clinicId: profileId ? `${verifier}:${profileId}` : verifier }, ttlMs), {
+    httpOnly: true, sameSite: 'lax', secure: settings.redirect.startsWith('https:'), path: '/api/auth/google/callback', maxAge: ttlMs,
+  });
+  res.redirect(googleAuthorization(settings, state, verifier));
+}
+
+router.get('/auth/google/start', (_req, res) => startGoogle(res));
+
+router.get('/auth/google/link', requireAuth, requireClinic, (req: AuthedRequest, res) => {
+  startGoogle(res, req.auth!.profile.id);
+});
+
+router.get('/auth/google/callback', async (req, res) => {
+  const settings = googleSettings();
+  const token = parseCookieValue(req.headers.cookie, googleCookie);
+  const stored = token ? verifySessionToken(token) : null;
+  res.clearCookie(googleCookie, { path: '/api/auth/google/callback' });
+  if (!settings || !stored?.clinicId || req.query.state !== stored.sub || typeof req.query.code !== 'string') {
+    res.redirect('/login?google=failed');
+    return;
+  }
+  try {
+    const [verifier, profileId] = stored.clinicId.split(':');
+    const identity = await googleIdentity(settings, req.query.code, verifier, stored.sub);
+    const store = getStore();
+    if (profileId) {
+      const sessionToken = parseCookieValue(req.headers.cookie, SESSION_COOKIE_NAME);
+      const session = sessionToken && verifySessionToken(sessionToken);
+      const current = store.profiles.find((p) => p.id === profileId && p.isActive && p.emailVerified);
+      if (!session || session.sub !== profileId || !current || store.profiles.some((p) =>
+        p.id !== profileId && p.googleSubject === identity.subject)) {
+        res.redirect('/profile?google=failed');
+        return;
+      }
+      current.googleSubject = identity.subject;
+      current.updatedAt = nowISO();
+      saveStore();
+      res.redirect('/profile?google=linked');
+      return;
+    }
+    const profile = store.profiles.find((p) => p.googleSubject === identity.subject && p.isActive && p.emailVerified);
+    const member = profile && store.clinicMembers.find((m) => m.profileId === profile.id && m.status === 'active');
+    if (!profile || !member) { res.redirect('/login?google=not-linked'); return; }
+    const ttlMs = 12 * 60 * 60_000;
+    setSessionCookie(req, res, signSessionToken({ sub: profile.id, clinicId: member.clinicId }, ttlMs), ttlMs);
+    res.redirect('/dashboard');
+  } catch {
+    res.redirect('/login?google=failed');
+  }
 });
 
 router.get('/auth/session', (req, res) => {
@@ -609,16 +722,16 @@ router.get('/auth/session', (req, res) => {
     res.json({ authenticated: false });
     return;
   }
-  const member = store.clinicMembers.find((m) => m.profileId === profile.id);
+  const member = store.clinicMembers.find((m) => m.profileId === profile.id && (!payload.clinicId || m.clinicId === payload.clinicId));
   if (member && member.status === 'disabled') {
     res.json({ authenticated: false });
     return;
   }
-  res.json({ authenticated: true, ...buildAuthPayload(profile) });
+  res.json({ authenticated: true, ...buildAuthPayload(profile, payload.clinicId) });
 });
 
 router.get('/auth/me', requireAuth, (req: AuthedRequest, res) => {
-  res.json(buildAuthPayload(req.auth!.profile));
+  res.json(buildAuthPayload(req.auth!.profile, req.auth!.clinic?.id));
 });
 
 router.put('/auth/profile', requireAuth, (req: AuthedRequest, res) => {
@@ -655,7 +768,7 @@ router.post('/auth/change-password', requireAuth, (req: AuthedRequest, res) => {
 });
 
 // ---------- ONBOARDING (4-STEP CLINIC SETUP WIZARD) ----------
-router.post('/onboarding/complete', requireAuth, (req: AuthedRequest, res) => {
+router.post('/onboarding/complete', requireAuth, async (req: AuthedRequest, res) => {
   const profile = req.auth!.profile;
   if (!profile.emailVerified) {
     res.status(403).json({ error: 'Please verify your email address before setting up your clinic.' });
@@ -811,6 +924,16 @@ router.post('/onboarding/complete', requireAuth, (req: AuthedRequest, res) => {
 
   saveStore();
 
+  if (mailConfigured()) {
+    await Promise.all(createdInvites.map(async (invite) => {
+      try {
+        await sendAuthMail(invite.email, 'You have been invited to Dental OS',
+          `Accept your clinic invitation: ${authLink('/accept-invitation', invite.token)}`);
+      } catch {
+        console.error('Dental OS onboarding invitation could not be delivered.');
+      }
+    }));
+  }
   const ttlMs = 1000 * 60 * 60 * 12;
   const token = signSessionToken({ sub: profile.id, clinicId }, ttlMs);
   setSessionCookie(req, res, token, ttlMs);
@@ -874,7 +997,7 @@ router.get('/dashboard', requireAuth, requireClinic, requirePermission('dashboar
     });
 
   const waitingPatientsCount = todayAppointments.filter(
-    (a) => a.status === 'arrived' || a.status === 'confirmed' || a.status === 'pending'
+    (a) => a.status === 'arrived'
   ).length;
 
   const activeTreatments = store.treatmentPlans.filter(
@@ -929,6 +1052,7 @@ router.get('/dashboard', requireAuth, requireClinic, requirePermission('dashboar
     kpis: {
       todayAppointmentsCount: todayAppointments.length,
       waitingPatientsCount,
+      upcomingRecallsCount: scopedAppointments.filter((a) => a.date >= today && a.isFollowUp && ['pending', 'confirmed', 'arrived'].includes(a.status)).length,
       activeTreatmentsCount: activeTreatments.length,
       todayRevenue: canViewFinance ? todayRevenue : null,
     },
@@ -956,6 +1080,7 @@ router.get('/search', requireAuth, requireClinic, (req: AuthedRequest, res) => {
         .filter(
           (p) =>
             p.clinicId === clinicId &&
+            canAccessPatient(store, req.auth!, p.id) &&
             p.status !== 'archived' &&
             (p.fullName.toLowerCase().includes(q) ||
               p.phone.replace(/\s+/g, '').includes(q.replace(/\s+/g, '')) ||
@@ -970,6 +1095,7 @@ router.get('/search', requireAuth, requireClinic, (req: AuthedRequest, res) => {
         .filter(
           (tp) =>
             tp.clinicId === clinicId &&
+            (req.auth!.member!.roleKey !== 'dentist' || tp.dentistId === req.auth!.member!.id) &&
             (tp.title.toLowerCase().includes(q) || tp.code.toLowerCase().includes(q))
         )
         .slice(0, 5)
@@ -979,7 +1105,8 @@ router.get('/search', requireAuth, requireClinic, (req: AuthedRequest, res) => {
   const appointments = hasPermission(permissions, 'appointments', 'view')
     ? store.appointments
         .filter((a) => {
-          if (a.clinicId !== clinicId || a.archivedAt) return false;
+          if (a.clinicId !== clinicId || a.archivedAt ||
+              (req.auth!.member!.roleKey === 'dentist' && a.dentistId !== req.auth!.member!.id)) return false;
           const patient = store.patients.find((p) => p.id === a.patientId);
           return (
             patient?.fullName.toLowerCase().includes(q) ||
@@ -1187,7 +1314,8 @@ router.get('/appointments', requireAuth, requireClinic, requirePermission('appoi
   const clinicId = req.auth!.clinic!.id;
   const { dentistId, serviceId, status, search } = req.query;
 
-  let list = store.appointments.filter((a) => a.clinicId === clinicId && !a.archivedAt);
+  let list = store.appointments.filter((a) => a.clinicId === clinicId && !a.archivedAt &&
+    (req.auth!.member!.roleKey !== 'dentist' || a.dentistId === req.auth!.member!.id));
   if (dentistId && dentistId !== 'all') list = list.filter((a) => a.dentistId === dentistId);
   if (serviceId && serviceId !== 'all') list = list.filter((a) => a.serviceId === serviceId);
   if (status && status !== 'all') list = list.filter((a) => a.status === status);
@@ -1237,7 +1365,7 @@ router.get('/appointments', requireAuth, requireClinic, requirePermission('appoi
   const services = store.services.filter((s) => s.clinicId === clinicId && s.isActive);
   const chairs = store.dentalChairs.filter((c) => c.clinicId === clinicId && c.status !== 'archived');
   const patients = store.patients
-    .filter((p) => p.clinicId === clinicId && p.status !== 'archived')
+    .filter((p) => p.clinicId === clinicId && p.status !== 'archived' && canAccessPatient(store, req.auth!, p.id))
     .map((p) => ({ id: p.id, code: p.code, fullName: p.fullName, phone: p.phone }));
   const workingHours = store.workingHours.filter((wh) => wh.clinicId === clinicId);
 
@@ -1252,10 +1380,11 @@ router.post('/appointments', requireAuth, requireClinic, requirePermission('appo
       const body = req.body || {};
 
       let patientId = String(body.patientId || '').trim();
+      let newPatient: Patient | undefined;
       if (!patientId && body.newPatient?.fullName && body.newPatient?.phone) {
         const now = nowISO();
         const existingCount = store.patients.filter((p) => p.clinicId === clinicId).length;
-        const createdPatient: Patient = {
+        newPatient = {
           id: generateId('pat'),
           clinicId,
           code: `PT-2026-${String(existingCount + 1).padStart(3, '0')}`,
@@ -1269,8 +1398,7 @@ router.post('/appointments', requireAuth, requireClinic, requirePermission('appo
           updatedAt: now,
           createdBy: req.auth!.profile.id,
         };
-        store.patients.push(createdPatient);
-        patientId = createdPatient.id;
+        patientId = newPatient.id;
       }
 
       const dentistId = String(body.dentistId || '').trim();
@@ -1289,6 +1417,20 @@ router.post('/appointments', requireAuth, requireClinic, requirePermission('appo
         endTime = addMinutesToTime(startTime, service.durationMinutes);
       }
 
+      const dentist = store.clinicMembers.find((m) => m.id === dentistId && m.clinicId === clinicId &&
+        m.status === 'active' && ['dentist', 'clinic_owner'].includes(m.roleKey));
+      const chair = store.dentalChairs.find((c) => c.id === chairId && c.clinicId === clinicId && c.status !== 'archived' && c.status !== 'maintenance');
+      if (!service?.isActive || !dentist || !chair || (!newPatient && !canAccessPatient(store, req.auth!, patientId)) ||
+        (req.auth!.member!.roleKey === 'dentist' && dentistId !== req.auth!.member!.id)) {
+        return { status: 400, payload: { error: 'Select an available clinic service, chair and assigned patient and dentist.' } };
+      }
+      const availability = checkDoctorAvailability(store, clinicId, dentistId, date, startTime, endTime);
+      if (availability) return { status: 409, payload: { error: availability } };
+      const requested = body.deskRequestId ? store.deskRequests?.find((r) => r.id === body.deskRequestId && r.clinicId === clinicId &&
+        r.kind === 'book' && r.status === 'pending' && r.patientId === patientId && r.dentistId === dentistId) : undefined;
+      if (body.deskRequestId && (!requested || !['clinic_owner', 'receptionist'].includes(req.auth!.member!.roleKey))) {
+        return { status: 409, payload: { error: 'This front desk booking request is no longer available.' } };
+      }
       const workingHours = store.workingHours.filter((wh) => wh.clinicId === clinicId);
       const settings = store.clinicSettings.find((s) => s.clinicId === clinicId);
       const check = validateAppointmentSchedule(
@@ -1304,6 +1446,9 @@ router.post('/appointments', requireAuth, requireClinic, requirePermission('appo
 
       const now = nowISO();
       const status: AppointmentStatus = body.status || 'pending';
+      if (status !== 'pending' && status !== 'confirmed') {
+        return { status: 400, payload: { error: 'A new appointment must be pending or confirmed.' } };
+      }
       const appt: Appointment = {
         id: generateId('appt'),
         clinicId,
@@ -1316,13 +1461,19 @@ router.post('/appointments', requireAuth, requireClinic, requirePermission('appo
         endTime,
         status,
         notes: body.notes ? String(body.notes).trim() : undefined,
-        isFollowUp: Boolean(body.isFollowUp),
+        isFollowUp: Boolean(requested || body.isFollowUp),
         archivedAt: null,
         createdAt: now,
         updatedAt: now,
         createdBy: req.auth!.profile.id,
       };
+      if (newPatient) store.patients.push(newPatient);
       store.appointments.push(appt);
+      if (requested) {
+        Object.assign(requested, { status: 'approved', resolvedAt: now, resolvedBy: req.auth!.profile.id, bookedAppointmentId: appt.id });
+        const recipient = store.clinicMembers.find((m) => m.id === requested.dentistId);
+        if (recipient) createNotification(clinicId, 'internal', 'Follow-up booked', 'Front desk scheduled the follow-up visit.', '/doctor-workspace', recipient.profileId);
+      }
       store.appointmentHistory.push({
         id: generateId('ah'),
         clinicId,
@@ -1366,7 +1517,7 @@ router.put('/appointments/:id', requireAuth, requireClinic, requirePermission('a
       const store = getStore();
       const clinicId = req.auth!.clinic!.id;
       const appt = store.appointments.find((a) => a.id === req.params.id && a.clinicId === clinicId);
-      if (!appt) {
+      if (!appt || (req.auth!.member!.roleKey === 'dentist' && appt.dentistId !== req.auth!.member!.id)) {
         return { status: 404, payload: { error: 'Appointment not found.' } };
       }
 
@@ -1378,6 +1529,26 @@ router.put('/appointments/:id', requireAuth, requireClinic, requirePermission('a
       const nextChair = body.chairId ? String(body.chairId) : appt.chairId;
       const nextStatus: AppointmentStatus = body.status || appt.status;
 
+      const moved = nextDate !== appt.date || nextStart !== appt.startTime || nextEnd !== appt.endTime ||
+        nextDentist !== appt.dentistId || nextChair !== appt.chairId;
+      const frontDesk = ['clinic_owner', 'receptionist'].includes(req.auth!.member!.roleKey);
+      if (moved && !frontDesk) {
+        return { status: 403, payload: { error: 'Submit a schedule change request for front desk approval.' } };
+      }
+      const visit = store.clinicalVisits?.find((v) => v.clinicId === clinicId && v.appointmentId === appt.id);
+      if (visit && (moved || nextStatus !== appt.status || (body.serviceId && body.serviceId !== appt.serviceId))) {
+        return { status: 409, payload: { error: 'Use the visit workflow after the examination starts.' } };
+      }
+      if (nextStatus !== appt.status && (!frontDesk || !['pending', 'confirmed', 'arrived', 'cancelled', 'no_show'].includes(nextStatus))) {
+        return { status: 409, payload: { error: 'Use the clinical workflow to start or complete an examination.' } };
+      }
+      if (nextStatus === 'arrived' && appt.status !== 'arrived' && !['pending', 'confirmed'].includes(appt.status)) {
+        return { status: 409, payload: { error: 'Only a pending or confirmed appointment can check in.' } };
+      }
+      if (moved) {
+        const availability = checkDoctorAvailability(store, clinicId, nextDentist, nextDate, nextStart, nextEnd);
+        if (availability) return { status: 409, payload: { error: availability } };
+      }
       if (nextStatus !== 'cancelled' && nextStatus !== 'no_show') {
         const workingHours = store.workingHours.filter((wh) => wh.clinicId === clinicId);
         const settings = store.clinicSettings.find((s) => s.clinicId === clinicId);
@@ -1456,8 +1627,13 @@ router.post('/appointments/:id/cancel', requireAuth, requireClinic, requirePermi
   const store = getStore();
   const clinicId = req.auth!.clinic!.id;
   const appt = store.appointments.find((a) => a.id === req.params.id && a.clinicId === clinicId);
-  if (!appt) {
+  if (!appt || (req.auth!.member!.roleKey === 'dentist' && appt.dentistId !== req.auth!.member!.id)) {
     res.status(404).json({ error: 'Appointment not found.' });
+    return;
+  }
+  if (!['clinic_owner', 'receptionist'].includes(req.auth!.member!.roleKey) ||
+    !['pending', 'confirmed', 'arrived', 'cancelled'].includes(appt.status)) {
+    res.status(409).json({ error: 'Front desk can cancel only a visit that has not started.' });
     return;
   }
   const prevLabel = APPOINTMENT_STATUS_META[appt.status].label;
@@ -1486,7 +1662,7 @@ router.get('/patients', requireAuth, requireClinic, requirePermission('patients'
   const today = getTodayISOInVN();
 
   const list = store.patients
-    .filter((p) => p.clinicId === clinicId && p.status !== 'archived')
+    .filter((p) => p.clinicId === clinicId && p.status !== 'archived' && canAccessPatient(store, req.auth!, p.id))
     .map((p) => {
       const dentistMem = store.clinicMembers.find((m) => m.id === p.assignedDentistId);
       const dentistProf = dentistMem ? store.profiles.find((pr) => pr.id === dentistMem.profileId) : null;
@@ -1570,7 +1746,7 @@ router.get('/patients/:id', requireAuth, requireClinic, requirePermission('patie
   const store = getStore();
   const clinicId = req.auth!.clinic!.id;
   const patient = store.patients.find((p) => p.id === req.params.id && p.clinicId === clinicId);
-  if (!patient) {
+  if (!patient || !canAccessPatient(store, req.auth!, patient.id)) {
     res.status(404).json({ error: 'Patient record not found in this clinic.' });
     return;
   }
@@ -1591,7 +1767,8 @@ router.get('/patients/:id', requireAuth, requireClinic, requirePermission('patie
     };
 
   const appointments = store.appointments
-    .filter((a) => a.clinicId === clinicId && a.patientId === patient.id)
+    .filter((a) => a.clinicId === clinicId && a.patientId === patient.id &&
+      (req.auth!.member!.roleKey !== 'dentist' || a.dentistId === req.auth!.member!.id))
     .map((a) => {
       const srv = store.services.find((s) => s.id === a.serviceId);
       const dm = store.clinicMembers.find((m) => m.id === a.dentistId);
@@ -1601,7 +1778,8 @@ router.get('/patients/:id', requireAuth, requireClinic, requirePermission('patie
     .sort((a, b) => `${b.date} ${b.startTime}`.localeCompare(`${a.date} ${a.startTime}`));
 
   const treatments = store.treatmentPlans
-    .filter((tp) => tp.clinicId === clinicId && tp.patientId === patient.id)
+    .filter((tp) => tp.clinicId === clinicId && tp.patientId === patient.id &&
+      (req.auth!.member!.roleKey !== 'dentist' || tp.dentistId === req.auth!.member!.id))
     .map((tp) => {
       const dm = store.clinicMembers.find((m) => m.id === tp.dentistId);
       const dp = dm ? store.profiles.find((pr) => pr.id === dm.profileId) : null;
@@ -1652,7 +1830,7 @@ router.put('/patients/:id', requireAuth, requireClinic, requirePermission('patie
   const store = getStore();
   const clinicId = req.auth!.clinic!.id;
   const patient = store.patients.find((p) => p.id === req.params.id && p.clinicId === clinicId);
-  if (!patient) {
+  if (!patient || !canAccessPatient(store, req.auth!, patient.id)) {
     res.status(404).json({ error: 'Patient record not found.' });
     return;
   }
@@ -1664,7 +1842,7 @@ router.put('/patients/:id', requireAuth, requireClinic, requirePermission('patie
   if (dateOfBirth !== undefined) patient.dateOfBirth = String(dateOfBirth);
   if (gender !== undefined) patient.gender = gender;
   if (address !== undefined) patient.address = String(address).trim();
-  if (assignedDentistId !== undefined) patient.assignedDentistId = assignedDentistId || undefined;
+  if (assignedDentistId !== undefined && req.auth!.member!.roleKey !== 'dentist') patient.assignedDentistId = assignedDentistId || undefined;
   if (status !== undefined) patient.status = status;
   if (notes !== undefined) patient.notes = String(notes);
   patient.updatedAt = nowISO();
@@ -1678,7 +1856,7 @@ router.put('/patients/:id/medical-history', requireAuth, requireClinic, requireP
   const store = getStore();
   const clinicId = req.auth!.clinic!.id;
   const patient = store.patients.find((p) => p.id === req.params.id && p.clinicId === clinicId);
-  if (!patient) {
+  if (!patient || !canAccessPatient(store, req.auth!, patient.id)) {
     res.status(404).json({ error: 'Patient not found.' });
     return;
   }
@@ -1718,7 +1896,7 @@ router.post('/patients/:id/attachments', requireAuth, requireClinic, requirePerm
   const store = getStore();
   const clinicId = req.auth!.clinic!.id;
   const patient = store.patients.find((p) => p.id === req.params.id && p.clinicId === clinicId);
-  if (!patient) {
+  if (!patient || !canAccessPatient(store, req.auth!, patient.id)) {
     res.status(404).json({ error: 'Patient not found.' });
     return;
   }
@@ -1766,7 +1944,7 @@ router.get('/attachments/:id/file', requireAuth, requireClinic, requirePermissio
   const store = getStore();
   const clinicId = req.auth!.clinic!.id;
   const att = store.patientAttachments.find((a) => a.id === req.params.id && a.clinicId === clinicId);
-  if (!att) {
+  if (!att || !canAccessPatient(store, req.auth!, att.patientId)) {
     res.status(404).json({ error: 'Attachment not found or access denied.' });
     return;
   }
@@ -1788,7 +1966,8 @@ router.get('/treatments', requireAuth, requireClinic, requirePermission('treatme
   const clinicId = req.auth!.clinic!.id;
 
   const list = store.treatmentPlans
-    .filter((tp) => tp.clinicId === clinicId)
+    .filter((tp) => tp.clinicId === clinicId &&
+      (req.auth!.member!.roleKey !== 'dentist' || tp.dentistId === req.auth!.member!.id))
     .map((tp) => {
       const patient = store.patients.find((p) => p.id === tp.patientId);
       const dm = store.clinicMembers.find((m) => m.id === tp.dentistId);
@@ -1808,7 +1987,7 @@ router.get('/treatments', requireAuth, requireClinic, requirePermission('treatme
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 
   const patients = store.patients
-    .filter((p) => p.clinicId === clinicId && p.status !== 'archived')
+    .filter((p) => p.clinicId === clinicId && p.status !== 'archived' && canAccessPatient(store, req.auth!, p.id))
     .map((p) => ({ id: p.id, code: p.code, fullName: p.fullName }));
   const dentists = store.clinicMembers
     .filter((m) => m.clinicId === clinicId && m.status === 'active' && (m.roleKey === 'dentist' || m.roleKey === 'clinic_owner'))
@@ -1826,7 +2005,8 @@ router.post('/treatments', requireAuth, requireClinic, requirePermission('treatm
   const { patientId, dentistId, title, examFindings, diagnosis, planSummary, estimatedCost, followUpDate, clinicalNotes, status } =
     req.body || {};
 
-  if (!patientId || !dentistId || !title) {
+  if (!patientId || !dentistId || !title || !canAccessPatient(store, req.auth!, String(patientId)) ||
+    (req.auth!.member!.roleKey === 'dentist' && dentistId !== req.auth!.member!.id)) {
     res.status(400).json({ error: 'Please select a patient, assigned dentist, and treatment plan title.' });
     return;
   }
@@ -1861,7 +2041,7 @@ router.get('/treatments/:id', requireAuth, requireClinic, requirePermission('tre
   const store = getStore();
   const clinicId = req.auth!.clinic!.id;
   const plan = store.treatmentPlans.find((tp) => tp.id === req.params.id && tp.clinicId === clinicId);
-  if (!plan) {
+  if (!plan || (req.auth!.member!.roleKey === 'dentist' && plan.dentistId !== req.auth!.member!.id)) {
     res.status(404).json({ error: 'Treatment plan not found.' });
     return;
   }
@@ -1905,13 +2085,17 @@ router.put('/treatments/:id', requireAuth, requireClinic, requirePermission('tre
   const store = getStore();
   const clinicId = req.auth!.clinic!.id;
   const plan = store.treatmentPlans.find((tp) => tp.id === req.params.id && tp.clinicId === clinicId);
-  if (!plan) {
+  if (!plan || (req.auth!.member!.roleKey === 'dentist' && plan.dentistId !== req.auth!.member!.id)) {
     res.status(404).json({ error: 'Treatment plan not found.' });
     return;
   }
 
   const body = req.body || {};
   if (body.title !== undefined) plan.title = String(body.title).trim();
+  if (plan.plannedSessions !== undefined && body.status !== undefined && body.status !== plan.status) {
+    res.status(409).json({ error: 'Update progress when you sign the clinical visit.' });
+    return;
+  }
   if (body.status !== undefined) plan.status = body.status as TreatmentStatus;
   if (body.examFindings !== undefined) plan.examFindings = String(body.examFindings);
   if (body.diagnosis !== undefined) plan.diagnosis = String(body.diagnosis);
@@ -1930,7 +2114,7 @@ router.post('/treatments/:id/items', requireAuth, requireClinic, requirePermissi
   const store = getStore();
   const clinicId = req.auth!.clinic!.id;
   const plan = store.treatmentPlans.find((tp) => tp.id === req.params.id && tp.clinicId === clinicId);
-  if (!plan) {
+  if (!plan || (req.auth!.member!.roleKey === 'dentist' && plan.dentistId !== req.auth!.member!.id)) {
     res.status(404).json({ error: 'Treatment plan not found.' });
     return;
   }
@@ -1967,7 +2151,8 @@ router.put('/treatments/:id/items/:itemId', requireAuth, requireClinic, requireP
   const item = store.treatmentItems.find(
     (ti) => ti.id === req.params.itemId && ti.treatmentPlanId === req.params.id && ti.clinicId === clinicId
   );
-  if (!item) {
+  if (!item || (req.auth!.member!.roleKey === 'dentist' && !store.treatmentPlans.some((plan) =>
+    plan.id === item.treatmentPlanId && plan.clinicId === clinicId && plan.dentistId === req.auth!.member!.id))) {
     res.status(404).json({ error: 'Procedure step not found.' });
     return;
   }
@@ -1992,7 +2177,7 @@ router.put('/patients/:patientId/dental-records', requireAuth, requireClinic, re
   const store = getStore();
   const clinicId = req.auth!.clinic!.id;
   const patient = store.patients.find((p) => p.id === req.params.patientId && p.clinicId === clinicId);
-  if (!patient) {
+  if (!patient || !canAccessPatient(store, req.auth!, patient.id)) {
     res.status(404).json({ error: 'Patient not found.' });
     return;
   }
@@ -2382,7 +2567,7 @@ router.get('/staff', requireAuth, requireClinic, requirePermission('staff', 'vie
   res.json({ members, invitations, roles, rolePermissions, auditLogs });
 });
 
-router.post('/staff/invitations', requireAuth, requireClinic, requirePermission('staff', 'create'), (req: AuthedRequest, res) => {
+router.post('/staff/invitations', requireAuth, requireClinic, requirePermission('staff', 'create'), async (req: AuthedRequest, res) => {
   const store = getStore();
   const clinicId = req.auth!.clinic!.id;
   const { email, fullName, roleKey, title } = req.body || {};
@@ -2418,7 +2603,16 @@ router.post('/staff/invitations', requireAuth, requireClinic, requirePermission(
   );
   recordAudit(req.auth!, 'staff', 'INVITE_STAFF', 'clinic_invitation', invitation.id, `Invited staff member ${invitation.fullName} (${invitation.roleKey}).`);
   saveStore();
-  res.status(201).json({ invitation });
+  let delivered = false;
+  if (mailConfigured()) {
+    try {
+      delivered = await sendAuthMail(invitation.email, 'You have been invited to Dental OS',
+        `Accept your clinic invitation: ${authLink('/accept-invitation', invitation.token)}`);
+    } catch {
+      console.error('Dental OS invitation email could not be delivered.');
+    }
+  }
+  res.status(201).json({ invitation, delivered, emailConfigured: mailConfigured() });
 });
 
 router.put('/staff/members/:id', requireAuth, requireClinic, requirePermission('staff', 'edit'), (req: AuthedRequest, res) => {
@@ -2494,6 +2688,16 @@ router.get('/notifications', requireAuth, requireClinic, requirePermission('noti
   const clinicId = req.auth!.clinic!.id;
   const profileId = req.auth!.profile.id;
   const canViewFinance = hasPermission(req.auth!.permissions, 'finance', 'view');
+
+  const today = getTodayISOInVN();
+  const memberId = req.auth!.member!.id;
+  const due = (store.careFollowUps ?? []).filter((row) => row.clinicId === clinicId && row.dentistId === memberId &&
+    row.status === 'pending' && !row.remindedAt && row.date <= today);
+  for (const item of due) {
+    createNotification(clinicId, 'follow_up_due', 'Patient follow-up due', `A follow-up was due on ${item.date}.`, '/doctor-workspace', profileId);
+    item.remindedAt = nowISO();
+  }
+  if (due.length) saveStore();
 
   const items = store.notifications
     .filter(

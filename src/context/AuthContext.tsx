@@ -113,7 +113,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const login = useCallback(
     async (email: string, password: string, rememberMe = false) => {
       const data = await apiRequest<
-        AuthSessionPayload & { token: string; demoVerificationCode?: string }
+        AuthSessionPayload & { token: string; demoVerificationCode?: string; verificationDeliveryFailed?: boolean }
       >('/api/auth/login', {
         method: 'POST',
         body: { email, password, rememberMe },
@@ -166,7 +166,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       acceptTerms: boolean;
     }) => {
       const data = await apiRequest<
-        AuthSessionPayload & { token: string; demoVerificationCode?: string }
+        AuthSessionPayload & { token: string; demoVerificationCode?: string; verificationDeliveryFailed?: boolean }
       >('/api/auth/register', {
         method: 'POST',
         body: payload,
@@ -175,9 +175,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setAuthToken(data.token);
       setDemoVerificationCode(data.demoVerificationCode || null);
       applySession(data);
+      if (data.verificationDeliveryFailed) pushToast('error', 'Verification email could not be sent', 'Request a new code on the verification page.');
       return data;
     },
-    [applySession]
+    [applySession, pushToast]
   );
 
   const verifyEmail = useCallback(

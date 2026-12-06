@@ -20,6 +20,7 @@ export type AppointmentStatus =
   | 'confirmed'
   | 'arrived'
   | 'in_progress'
+  | 'awaiting_checkout'
   | 'completed'
   | 'cancelled'
   | 'no_show';
@@ -239,6 +240,7 @@ export interface TreatmentPlan {
   diagnosis: string;
   planSummary: string;
   estimatedCost: number;
+  plannedSessions?: number;
   followUpDate?: string;
   clinicalNotes?: string;
   createdAt: string;

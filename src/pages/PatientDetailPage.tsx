@@ -87,7 +87,7 @@ type TabKey =
 
 export default function PatientDetailPage() {
   const { id } = useParams<{ id: string }>();
-  const { can, pushToast } = useAuth();
+  const { can, member, pushToast } = useAuth();
   const navigate = useNavigate();
 
   const [data, setData] = useState<PatientDetailResponse | null>(null);
@@ -588,7 +588,10 @@ export default function PatientDetailPage() {
                             label={meta.label}
                           />
                         </td>
-                        <td className="py-3 px-4 text-xs text-slate-500">{a.notes || '—'}</td>
+                        <td className="py-3 px-4 text-xs text-slate-500">
+                          <p>{a.notes || '—'}</p>
+                          {member?.roleKey !== 'dental_assistant' && <Link to={`/visits/${a.id}`} className="mt-1 inline-block font-semibold text-brand-ink">Open visit</Link>}
+                        </td>
                       </tr>
                     );
                   })}

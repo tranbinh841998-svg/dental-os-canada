@@ -46,6 +46,7 @@ interface DashboardData {
   kpis: {
     todayAppointmentsCount: number;
     waitingPatientsCount: number;
+    upcomingRecallsCount: number;
     activeTreatmentsCount: number;
     todayRevenue: number | null;
   };
@@ -166,6 +167,8 @@ export default function DashboardPage() {
     return <ErrorState message={error} onRetry={() => setRefreshCount((count) => count + 1)} />;
   }
 
+  const frontDesk = member?.roleKey === 'clinic_owner' || member?.roleKey === 'receptionist';
+  const clinician = member?.roleKey === 'clinic_owner' || member?.roleKey === 'dentist';
   const greeting = getVietnameseGreeting(user?.fullName || '', member?.roleKey);
   const initialLoad = !data;
   const metrics: DashboardMetric[] = [
@@ -181,7 +184,7 @@ export default function DashboardPage() {
     {
       label: 'Waiting Patients',
       value: data?.kpis.waitingPatientsCount ?? 0,
-      detail: 'Pending / checked in',
+      detail: 'Checked in · awaiting dentist',
       icon: Clock,
       iconClass: 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200',
       path: '/appointments',
@@ -206,7 +209,7 @@ export default function DashboardPage() {
       linkLabel: 'Finance',
     } : {
       label: 'Upcoming Recalls',
-      value: data?.upcomingAppointments.length ?? 0,
+      value: data?.kpis.upcomingRecallsCount ?? 0,
       detail: 'Prepare charts & rooms',
       icon: Activity,
       iconClass: 'bg-brand-tint text-brand-ink',
@@ -325,7 +328,7 @@ export default function DashboardPage() {
                             />
                           </td>
                           <td className="py-3 px-3.5 text-right whitespace-nowrap">
-                            {can('appointments', 'edit') && appt.status === 'pending' && (
+                            {frontDesk && can('appointments', 'edit') && appt.status === 'pending' && (
                               <Button
                                 size="sm"
                                 variant="secondary"
@@ -334,7 +337,7 @@ export default function DashboardPage() {
                                 Confirm
                               </Button>
                             )}
-                            {can('appointments', 'edit') && appt.status === 'confirmed' && (
+                            {frontDesk && can('appointments', 'edit') && appt.status === 'confirmed' && (
                               <Button
                                 size="sm"
                                 variant="secondary"
@@ -343,22 +346,11 @@ export default function DashboardPage() {
                                 Check In
                               </Button>
                             )}
-                            {can('appointments', 'edit') && appt.status === 'arrived' && (
-                              <Button
-                                size="sm"
-                                onClick={() => handleQuickStatus(appt.id, 'in_progress')}
-                              >
-                                Seat Patient
-                              </Button>
-                            )}
-                            {can('appointments', 'edit') && appt.status === 'in_progress' && (
-                              <Button
-                                size="sm"
-                                variant="secondary"
-                                onClick={() => handleQuickStatus(appt.id, 'completed')}
-                              >
-                                Complete
-                              </Button>
+                            {((clinician && ['arrived', 'in_progress'].includes(appt.status)) ||
+                              ((frontDesk || clinician) && appt.status === 'awaiting_checkout')) && (
+                              <Link className="text-sm font-semibold text-brand-ink hover:underline" to={`/visits/${appt.id}`}>
+                                {appt.status === 'awaiting_checkout' && frontDesk ? 'Check-out' : 'Open visit'}
+                              </Link>
                             )}
                             {appt.status === 'completed' && (
                               <span className="text-xs text-slate-400">Done</span>

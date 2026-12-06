@@ -259,6 +259,13 @@ export function ProfilePage() {
   const [newPassword, setNewPassword] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingPass, setSavingPass] = useState(false);
+  const [googleConfigured, setGoogleConfigured] = useState(false);
+  const googleResult = new URLSearchParams(window.location.search).get('google');
+  useEffect(() => {
+    apiRequest<{ googleOAuthConfigured: boolean }>('/api/system/status')
+      .then((status) => setGoogleConfigured(status.googleOAuthConfigured))
+      .catch(() => setGoogleConfigured(false));
+  }, []);
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -306,6 +313,12 @@ export function ProfilePage() {
         description="Manage your personal information and DENTAL OS sign-in password."
       />
 
+      {googleConfigured && <Card className="space-y-2 p-5">
+        <h2 className="text-lg font-bold">Google sign-in</h2>
+        {googleResult === 'linked' && <p role="status" className="text-sm">Google account linked.</p>}
+        {googleResult === 'failed' && <p role="alert" className="text-sm">Could not link this Google account.</p>}
+        <a className="text-sm font-semibold text-brand-ink hover:underline" href="/api/auth/google/link">Link Google account</a>
+      </Card>}
       <Card className="ui-panel-enter p-5 sm:p-6">
         <form onSubmit={handleSaveProfile} className="space-y-4">
           <div className="ui-detail-hero flex flex-wrap items-center gap-4 rounded-xl p-4 sm:p-5">

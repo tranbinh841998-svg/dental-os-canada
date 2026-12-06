@@ -34,6 +34,13 @@ export const APPOINTMENT_STATUS_META: Record<
     textClass: 'text-teal-700 dark:text-teal-300',
     bgClass: 'bg-teal-50/80 dark:bg-teal-950/50 border-teal-200/80 dark:border-teal-800/70',
   },
+  awaiting_checkout: {
+    label: 'Awaiting Check-out',
+    color: '#B45309',
+    dotClass: 'bg-amber-500',
+    textClass: 'text-amber-700 dark:text-amber-300',
+    bgClass: 'bg-amber-50/80 dark:bg-amber-950/50 border-amber-200/80 dark:border-amber-800/70',
+  },
   completed: {
     label: 'Completed',
     color: '#16A34A',

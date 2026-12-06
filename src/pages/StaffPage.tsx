@@ -103,7 +103,7 @@ export default function StaffPage() {
     }
     setInviting(true);
     try {
-      await apiRequest('/api/staff/invitations', {
+      const result = await apiRequest<{ delivered: boolean; emailConfigured: boolean }>('/api/staff/invitations', {
         method: 'POST',
         body: {
           fullName: invFullName.trim(),
@@ -112,7 +112,8 @@ export default function StaffPage() {
           title: invTitle.trim() || ROLE_LABELS[invRole],
         },
       });
-      pushToast('success', 'Staff invitation created');
+      pushToast('success', result.delivered ? 'Staff invitation emailed' : 'Staff invitation created',
+        result.delivered ? undefined : result.emailConfigured ? 'Email delivery failed. Copy the invitation link from the list.' : 'Share the invitation link from the list.');
       setInviteOpen(false);
       setInvFullName('');
       setInvEmail('');

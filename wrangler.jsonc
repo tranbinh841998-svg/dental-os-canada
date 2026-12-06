@@ -2,6 +2,7 @@
   "name": "dental-os-canada-staging",
   "main": "src/cloudflare/worker.ts",
   "compatibility_date": "2026-12-05",
+  "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
   "preview_urls": false,
   "alias": { "express": "express-worker" },

@@ -15,6 +15,7 @@ import {
   Plus,
   Search,
   Settings,
+  Stethoscope,
   Sun,
   Users,
   UserCog,
@@ -36,6 +37,7 @@ interface NavItem {
 }
 
 const MAIN_NAV: NavItem[] = [
+  { to: '/doctor-workspace', label: 'Doctor Workspace', module: 'appointments', icon: Stethoscope },
   { to: '/dashboard', label: 'Dashboard', module: 'dashboard', icon: LayoutDashboard },
   { to: '/clinic', label: 'Clinic', module: 'clinic', icon: Building2 },
   { to: '/appointments', label: 'Appointments', module: 'appointments', icon: Calendar },
@@ -47,6 +49,7 @@ const MAIN_NAV: NavItem[] = [
 
 const ROUTE_TITLES: Record<string, string> = {
   '/dashboard': 'Dashboard',
+  '/doctor-workspace': 'Doctor Workspace',
   '/clinic': 'Clinic Management',
   '/appointments': 'Appointments',
   '/patients': 'Patients',
@@ -169,7 +172,10 @@ export default function AppLayout() {
 
   const baseRoute = `/${location.pathname.split('/')[1] || 'dashboard'}`;
   const breadcrumbTitle = ROUTE_TITLES[baseRoute] || 'Dashboard';
-  const visibleMainNav = MAIN_NAV.filter((item) => can(item.module, 'view'));
+  const visibleMainNav = MAIN_NAV.filter((item) => can(item.module, 'view') &&
+    (item.to !== '/doctor-workspace' || member?.roleKey !== 'dental_assistant'))
+    .map((item) => item.to === '/doctor-workspace' && member?.roleKey === 'receptionist'
+      ? { ...item, label: 'Front Desk Queue' } : item);
 
   const handleLogout = () => {
     logout();

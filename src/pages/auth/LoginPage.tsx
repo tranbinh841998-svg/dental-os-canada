@@ -28,7 +28,11 @@ export default function LoginPage() {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(() => {
+    const google = new URLSearchParams(window.location.search).get('google');
+    if (google === 'not-linked') return 'Sign in with your password and link Google from Account Profile first.';
+    return google === 'failed' ? 'Google sign-in failed. Try again or sign in with your password.' : '';
+  });
   const [submitting, setSubmitting] = useState(false);
   const [systemStatus, setSystemStatus] = useState<DemoStatusResponse | null>(null);
 
@@ -193,9 +197,9 @@ export default function LoginPage() {
             </Button>
 
             {systemStatus?.googleOAuthConfigured && (
-              <Button type="button" variant="secondary" size="lg" className="w-full">
+              <a href="/api/auth/google/start" className="block rounded-xl border border-brand-border p-3 text-center text-sm font-semibold text-brand-ink">
                 Continue with Google
-              </Button>
+              </a>
             )}
           </form>
 

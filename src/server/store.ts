@@ -37,11 +37,17 @@ import {
   ROLE_LABELS,
 } from '../shared/rbac.ts';
 import { getTodayISOInVN } from '../shared/scheduling.ts';
+import type { CareFollowUp, ClinicalVisit, DeskRequest } from '../shared/doctorWorkflow.ts';
 import { hashPassword } from './crypto.ts';
 
 export interface StoredProfile extends Profile {
   passwordHash: string;
   verificationCode?: string;
+  verificationExpiresAt?: string;
+  verificationAttempts?: number;
+  verificationSentAt?: string;
+  resetRequestedAt?: string;
+  googleSubject?: string;
   resetToken?: string;
   resetTokenExpiresAt?: string;
 }
@@ -70,6 +76,9 @@ export interface DatabaseState {
   expenses: Expense[];
   notifications: NotificationItem[];
   auditLogs: AuditLog[];
+  clinicalVisits?: ClinicalVisit[];
+  deskRequests?: DeskRequest[];
+  careFollowUps?: CareFollowUp[];
 }
 
 export interface StoreBackend {
@@ -1464,7 +1473,10 @@ export function withAppointmentLock<T>(task: () => Promise<T> | T): Promise<T> {
 }
 
 export function sanitizeProfile(profile: StoredProfile): Profile {
-  const { passwordHash: _ph, verificationCode: _vc, resetToken: _rt, resetTokenExpiresAt: _re, ...safe } = profile;
+  const {
+    passwordHash, verificationCode, verificationExpiresAt, verificationAttempts, verificationSentAt,
+    resetToken, resetTokenExpiresAt, resetRequestedAt, googleSubject, ...safe
+  } = profile;
   return safe;
 }
 

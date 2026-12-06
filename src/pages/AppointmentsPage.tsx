@@ -141,7 +141,9 @@ const DATE_NAV_CONTROL =
   'cursor-pointer text-slate-600 dark:text-slate-300 transition-colors hover:bg-brand-tint hover:text-brand-ink focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand';
 
 export default function AppointmentsPage() {
-  const { can, pushToast } = useAuth();
+  const { member, can, pushToast } = useAuth();
+  const frontDesk = member?.roleKey === 'clinic_owner' || member?.roleKey === 'receptionist';
+  const workflowAccess = frontDesk || member?.roleKey === 'dentist';
   const [searchParams, setSearchParams] = useSearchParams();
   const canView = can('appointments', 'view');
   const linkedAppointmentId = searchParams.get('appointmentId');
@@ -173,8 +175,13 @@ export default function AppointmentsPage() {
   const [status, setStatus] = useState<AppointmentStatus>('pending');
   const [notes, setNotes] = useState('');
   const [isFollowUp, setIsFollowUp] = useState(false);
+  const [deskRequestId, setDeskRequestId] = useState('');
   const [formError, setFormError] = useState('');
   const [saving, setSaving] = useState(false);
+  const activeVisit = editingAppt && ['in_progress', 'awaiting_checkout', 'completed', 'cancelled', 'no_show'].includes(editingAppt.status);
+  const appointmentStatusOptions: AppointmentStatus[] = !editingAppt
+    ? ['pending', 'confirmed'] : frontDesk && !activeVisit
+      ? ['pending', 'confirmed', 'arrived', 'cancelled', 'no_show'] : [editingAppt.status];
 
   // Drag & Drop reschedule confirmation
   const [draggedAppt, setDraggedAppt] = useState<EnrichedAppointment | null>(null);
@@ -213,23 +220,35 @@ export default function AppointmentsPage() {
     if (!data) return;
     if (searchParams.get('action') === 'create' && can('appointments', 'create')) {
       const prePatient = searchParams.get('patientId') || '';
-      openCreateDrawer(selectedDate, '09:00', prePatient);
+      const requestId = searchParams.get('deskRequestId');
+      const requestedDate = searchParams.get('date');
+      const requestedDentist = searchParams.get('dentistId');
+      openCreateDrawer(requestedDate && requestedDate >= getTodayISOInVN() ? requestedDate : selectedDate, '09:00', prePatient);
+      if (requestId && frontDesk) {
+        setDeskRequestId(requestId);
+        setIsFollowUp(true);
+        if (requestedDentist) setDentistId(requestedDentist);
+      }
       const remainingParams = new URLSearchParams(searchParams);
       remainingParams.delete('action');
       remainingParams.delete('patientId');
+      remainingParams.delete('dentistId');
+      remainingParams.delete('date');
+      remainingParams.delete('deskRequestId');
       setSearchParams(remainingParams, { replace: true });
     }
   }, [data, searchParams]);
 
   const openCreateDrawer = (targetDate = selectedDate, targetStart = '09:00', prePatientId = '') => {
     setEditingAppt(null);
+    setDeskRequestId('');
     setPatientMode('existing');
     setPatientId(prePatientId || data?.patients[0]?.id || '');
     setNewPatientName('');
     setNewPatientPhone('');
     const defaultSrv = data?.services[0];
     setServiceId(defaultSrv?.id || '');
-    setDentistId(data?.dentists[0]?.id || '');
+    setDentistId(member?.roleKey === 'dentist' ? member.id : data?.dentists[0]?.id || '');
     setChairId(data?.chairs[0]?.id || '');
     setDate(targetDate);
     setStartTime(targetStart);
@@ -336,6 +355,7 @@ export default function AppointmentsPage() {
         status: overrideStatus || status,
         notes,
         isFollowUp,
+        deskRequestId: editingAppt ? undefined : deskRequestId || undefined,
       };
 
       if (editingAppt) {
@@ -357,6 +377,7 @@ export default function AppointmentsPage() {
         );
       }
       setDrawerOpen(false);
+      if (deskRequestId && !editingAppt) setDeskRequestId('');
       loadAppointments();
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : 'Unable to save appointment.';
@@ -868,8 +889,9 @@ export default function AppointmentsPage() {
                               />
                             </td>
                             <td className="py-3 px-4 text-right whitespace-nowrap">
+                              {workflowAccess && <Link to={`/visits/${appt.id}`} className="mr-2 font-semibold text-brand-ink">Open visit</Link>}
                               <Button size="sm" variant="secondary" onClick={() => openEditDrawer(appt)}>
-                                Details / Reschedule
+                                Details{frontDesk ? ' / Reschedule' : ''}
                               </Button>
                             </td>
                           </tr>
@@ -1065,7 +1087,7 @@ export default function AppointmentsPage() {
                 onChange={(e) => setStatus(e.target.value as AppointmentStatus)}
                 className={inputClassName}
               >
-                {(Object.keys(APPOINTMENT_STATUS_META) as AppointmentStatus[]).map((st) => (
+                {appointmentStatusOptions.map((st) => (
                   <option key={st} value={st}>
                     {APPOINTMENT_STATUS_META[st].label}
                   </option>
@@ -1096,8 +1118,10 @@ export default function AppointmentsPage() {
           </Field>
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
-            <div>
-              {editingAppt && editingAppt.status !== 'cancelled' && can('appointments', 'edit') && (
+            <div className="flex flex-wrap items-center gap-2">
+              {editingAppt && workflowAccess && <Link className="text-sm font-semibold text-brand-ink" to={`/visits/${editingAppt.id}`}>Open visit</Link>}
+              {editingAppt && !frontDesk && member?.roleKey === 'dentist' && <Link className="text-sm font-semibold text-brand-ink" to="/doctor-workspace#schedule-request">Request schedule change</Link>}
+              {editingAppt && frontDesk && ['pending', 'confirmed', 'arrived'].includes(editingAppt.status) && can('appointments', 'edit') && (
                 <Button variant="danger" size="sm" onClick={() => handleSoftCancel(editingAppt)}>
                   Cancel Appointment
                 </Button>
@@ -1116,7 +1140,7 @@ export default function AppointmentsPage() {
                   Save as Pending
                 </Button>
               )}
-              <Button
+              {(!editingAppt || frontDesk && !activeVisit) && <Button
                 disabled={saving}
                 onClick={() => saveAppointment(editingAppt ? undefined : 'confirmed')}
               >
@@ -1125,7 +1149,7 @@ export default function AppointmentsPage() {
                   : editingAppt
                     ? 'Save Changes'
                     : 'Save & Confirm'}
-              </Button>
+              </Button>}
             </div>
           </div>
 
